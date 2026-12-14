@@ -1,13 +1,14 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod layout;
+mod tray;
 mod win;
 
-use layout::{half, split, Rect, Slot};
+use layout::{complementary, half, split, Rect, Slot};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const KEYS: [(i32, u32); 9] = [
     (1, 0x31),
@@ -21,21 +22,31 @@ const KEYS: [(i32, u32); 9] = [
     (9, 0x30),
 ];
 
+const AUTO_PAIR_WINDOW: Duration = Duration::from_secs(10);
+const SIZE_TOLERANCE: i32 = 12;
+
 const HELP: &str = "\
 duosnap - align two windows
 
-Ctrl+Alt+1   current window -> left half
-Ctrl+Alt+2   current window -> right half
-Ctrl+Alt+3   current window -> top half
-Ctrl+Alt+4   current window -> bottom half
-Ctrl+Alt+5   pair two most recent windows side by side (50/50)
+The tray icon shows duosnap is running. Double-click it for this help.
+
+Ctrl+Alt+1   focused window -> left half
+Ctrl+Alt+2   focused window -> right half
+
+Snap one app left, focus the other, snap it right within 10 seconds:
+they pair and bind automatically. That is the quickest way to set up a
+working pair.
+
+Ctrl+Alt+3   focused window -> top half
+Ctrl+Alt+4   focused window -> bottom half
+Ctrl+Alt+5   pair the two most recent windows 50/50
 Ctrl+Alt+6   pair them 65/35
 Ctrl+Alt+7   pair them stacked 50/50
 Ctrl+Alt+8   bind/unbind the pair (resizing one keeps the split)
 Ctrl+Alt+0   quit
 
-Bind mode: after pairing, press 8. Resize either window and the
-other follows so the two stay flush. Press 8 again to release.";
+Bind mode: resize either window and the other follows so the two stay
+flush at the same ratio. Press 8 again to release them.";
 
 struct Pair {
     first: isize,
@@ -47,9 +58,18 @@ struct Pair {
     last_second: Rect,
 }
 
+#[derive(Clone, Copy)]
+struct SnapMark {
+    hwnd: isize,
+    slot: Slot,
+    work: Rect,
+    at: Instant,
+}
+
 struct Shared {
     mru: Mutex<Vec<isize>>,
     pair: Mutex<Option<Pair>>,
+    last_snap: Mutex<Option<SnapMark>>,
 }
 
 fn log_file() -> std::path::PathBuf {
@@ -61,7 +81,7 @@ fn log_file() -> std::path::PathBuf {
     dir.join("duosnap.log")
 }
 
-fn log(msg: &str) {
+pub(crate) fn log(msg: &str) {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -87,6 +107,7 @@ fn main() {
     let shared = Arc::new(Shared {
         mru: Mutex::new(Vec::new()),
         pair: Mutex::new(None),
+        last_snap: Mutex::new(None),
     });
 
     let mut registered = 0;
@@ -99,10 +120,19 @@ fn main() {
     }
     log(&format!("duosnap started, {registered} hotkeys registered"));
 
+    let tray_shared = Arc::clone(&shared);
+    if tray::install(Box::new(move |action| on_tray(action, &tray_shared))) {
+        log("tray icon installed");
+    } else {
+        log("tray icon unavailable, hotkeys still work");
+    }
+
     let tracker = Arc::clone(&shared);
     thread::spawn(move || track(tracker));
 
     win::message_loop(|id| handle(id, &shared));
+
+    tray::remove();
     log("duosnap exited");
 }
 
@@ -140,60 +170,180 @@ fn handle(id: i32, shared: &Shared) {
     }
 
     match id {
-        1 => snap_current(Slot::Left),
-        2 => snap_current(Slot::Right),
-        3 => snap_current(Slot::Top),
-        4 => snap_current(Slot::Bottom),
+        1 => snap_current(shared, Slot::Left),
+        2 => snap_current(shared, Slot::Right),
+        3 => snap_current(shared, Slot::Top),
+        4 => snap_current(shared, Slot::Bottom),
         5 => make_pair(shared, 0.5, false),
         6 => make_pair(shared, 0.65, false),
         7 => make_pair(shared, 0.5, true),
         8 => toggle_bind(shared),
-        9 => win::quit(),
+        9 => {
+            tray::remove();
+            win::quit();
+        }
         _ => {}
     }
 }
 
-fn snap_current(slot: Slot) {
-    let h = win::foreground();
-    if !win::is_candidate(h) {
-        return;
-    }
-    if let Some(work) = win::work_area(h) {
-        let target = half(work, slot);
-        win::place(h, target);
-        log(&format!("snap {slot:?} -> {target:?}"));
+fn on_tray(action: tray::Action, shared: &Shared) {
+    match action {
+        tray::Action::Pair50 => make_pair(shared, 0.5, false),
+        tray::Action::Pair65 => make_pair(shared, 0.65, false),
+        tray::Action::PairStack => make_pair(shared, 0.5, true),
+        tray::Action::ToggleBind => toggle_bind(shared),
+        tray::Action::Help => win::info("duosnap", HELP),
+        tray::Action::Quit => {
+            tray::remove();
+            win::quit();
+        }
     }
 }
 
+fn accepts(h: isize, target: Rect) -> bool {
+    win::window_rect(h)
+        .map(|r| (r.w - target.w).abs() <= SIZE_TOLERANCE && (r.h - target.h).abs() <= SIZE_TOLERANCE)
+        .unwrap_or(false)
+}
+
+fn clear_last_snap(shared: &Shared) {
+    if let Ok(mut mark) = shared.last_snap.lock() {
+        *mark = None;
+    }
+}
+
+fn snap_current(shared: &Shared, slot: Slot) {
+    let h = win::foreground();
+    if !win::is_candidate(h) {
+        log("snap skipped: focused window is not eligible");
+        return;
+    }
+    let Some(work) = win::work_area(h) else {
+        log("snap skipped: no monitor work area");
+        return;
+    };
+
+    let target = half(work, slot);
+    win::place(h, target);
+    log(&format!("snap {slot:?} -> {target:?} accepted {}", accepts(h, target)));
+
+    let previous = shared.last_snap.lock().ok().and_then(|mark| *mark);
+    let mut paired = false;
+    if let Some(p) = previous {
+        if p.hwnd != h
+            && p.at.elapsed() < AUTO_PAIR_WINDOW
+            && p.work == work
+            && complementary(p.slot, slot)
+        {
+            paired = auto_pair(shared, p, h, slot, work);
+        }
+    }
+
+    if paired {
+        clear_last_snap(shared);
+    } else if let Ok(mut mark) = shared.last_snap.lock() {
+        *mark = Some(SnapMark { hwnd: h, slot, work, at: Instant::now() });
+    }
+}
+
+fn auto_pair(shared: &Shared, previous: SnapMark, current: isize, slot: Slot, work: Rect) -> bool {
+    let vertical = matches!(slot, Slot::Top | Slot::Bottom);
+    let current_is_first = matches!(slot, Slot::Left | Slot::Top);
+    let (first, second) = if current_is_first {
+        (current, previous.hwnd)
+    } else {
+        (previous.hwnd, current)
+    };
+
+    if !win::is_candidate(first) || !win::is_candidate(second) {
+        return false;
+    }
+
+    let (a, b) = split(work, 0.5, vertical);
+    win::place(first, a);
+    win::place(second, b);
+    if !accepts(first, a) || !accepts(second, b) {
+        log("auto-pair skipped: a window refused the half-screen size");
+        return false;
+    }
+
+    let last_first = win::window_rect(first).unwrap_or(a);
+    let last_second = win::window_rect(second).unwrap_or(b);
+    if let Ok(mut pair) = shared.pair.lock() {
+        *pair = Some(Pair {
+            first,
+            second,
+            ratio: 0.5,
+            vertical,
+            bound: true,
+            last_first,
+            last_second,
+        });
+    }
+    log(&format!("auto-pair + bind {first} + {second}"));
+    true
+}
+
 fn make_pair(shared: &Shared, ratio: f64, vertical: bool) {
-    let picks = recent_windows(shared);
-    if picks.len() < 2 {
+    let recent = recent_windows(shared);
+    if recent.len() < 2 {
         log("pair skipped: need two recently used windows");
         return;
     }
-    let first = picks[0];
-    let second = picks[1];
-    if let Some(work) = win::work_area(first) {
-        let (a, b) = split(work, ratio, vertical);
-        win::place(first, a);
-        win::place(second, b);
-        let stored_a = win::window_rect(first).unwrap_or(a);
-        let stored_b = win::window_rect(second).unwrap_or(b);
+
+    let mut first = None;
+    let mut work = Rect { x: 0, y: 0, w: 0, h: 0 };
+    for &h in &recent {
+        if !win::is_candidate(h) {
+            continue;
+        }
+        let Some(area) = win::work_area(h) else {
+            continue;
+        };
+        let (target, _) = split(area, ratio, vertical);
+        win::place(h, target);
+        if accepts(h, target) {
+            first = Some(h);
+            work = area;
+            break;
+        }
+        log(&format!("pair: window {h} refused the size, trying next"));
+    }
+
+    let Some(first) = first else {
+        log("pair skipped: no resizable window found");
+        return;
+    };
+
+    let (a, b) = split(work, ratio, vertical);
+    for &h in &recent {
+        if h == first || !win::is_candidate(h) {
+            continue;
+        }
+        win::place(h, b);
+        if !accepts(h, b) {
+            log(&format!("pair: window {h} refused the size, trying next"));
+            continue;
+        }
+        let last_first = win::window_rect(first).unwrap_or(a);
+        let last_second = win::window_rect(h).unwrap_or(b);
         if let Ok(mut pair) = shared.pair.lock() {
             *pair = Some(Pair {
                 first,
-                second,
+                second: h,
                 ratio,
                 vertical,
                 bound: false,
-                last_first: stored_a,
-                last_second: stored_b,
+                last_first,
+                last_second,
             });
         }
-        log(&format!(
-            "pair {first} + {second} ratio {ratio:.2} vertical {vertical}"
-        ));
+        clear_last_snap(shared);
+        log(&format!("pair {first} + {h} ratio {ratio:.2} vertical {vertical}"));
+        return;
     }
+
+    log("pair skipped: no second resizable window found");
 }
 
 fn toggle_bind(shared: &Shared) {

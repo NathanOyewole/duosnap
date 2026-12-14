@@ -28,12 +28,22 @@ impl Rect {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
     Left,
     Right,
     Top,
     Bottom,
+}
+
+pub fn complementary(a: Slot, b: Slot) -> bool {
+    matches!(
+        (a, b),
+        (Slot::Left, Slot::Right)
+            | (Slot::Right, Slot::Left)
+            | (Slot::Top, Slot::Bottom)
+            | (Slot::Bottom, Slot::Top)
+    )
 }
 
 pub fn half(work: Rect, slot: Slot) -> Rect {
@@ -127,5 +137,13 @@ mod tests {
         let a = Rect { x: 0, y: 0, w: 960, h: 1080 };
         assert!(!a.size_changed(Rect { x: 400, y: 30, w: 960, h: 1080 }));
         assert!(a.size_changed(Rect { x: 0, y: 0, w: 900, h: 1080 }));
+    }
+
+    #[test]
+    fn only_opposite_slots_pair() {
+        assert!(complementary(Slot::Left, Slot::Right));
+        assert!(complementary(Slot::Bottom, Slot::Top));
+        assert!(!complementary(Slot::Left, Slot::Left));
+        assert!(!complementary(Slot::Left, Slot::Top));
     }
 }

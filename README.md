@@ -25,15 +25,32 @@ Graphics rotation shortcuts).
 | `Ctrl+Alt+8` | bind/unbind the current pair |
 | `Ctrl+Alt+0` | quit |
 
-**Bind mode** is the point of the tool. After creating a pair, press `Ctrl+Alt+8`
-and drag the divider: the other window follows, so the two always stay flush at
-the ratio you left them. Bind reacts to resizes; dragging a whole window around
-is left alone (move the pair by snapping again).
+### The two-key workflow
+
+1. Focus app A, press `Ctrl+Alt+1` (it goes to the left half).
+2. Focus app B, press `Ctrl+Alt+2` within 10 seconds.
+
+They pair and bind automatically. That is the whole setup.
+
+**Bind mode** is the point of the tool: resize either window and the other
+follows, so the two always stay flush at the same ratio. Press `Ctrl+Alt+8` to
+release them. Bind reacts to resizes; dragging a whole window around is left
+alone.
+
+Pairing skips windows that refuse the size (dialogs, fixed-size windows) and
+picks the next recent resizable window instead.
+
+## Tray icon
+
+duosnap lives in the notification area. It shows a balloon when it starts and a
+right-click menu with the pair commands, help, and quit. Double-click it for the
+hotkey list. Windows 11 may hide the icon under the `^` overflow until you pin
+it.
 
 ## Run
 
-Download `duosnap.exe` from the latest release and run it. It lives in the
-notification area-less background and only responds to hotkeys.
+Download `duosnap.exe` from the latest release and run it. It sits in the
+notification area and only responds to hotkeys.
 
 To start it with Windows, put a shortcut to `duosnap.exe` in
 `shell:startup` (Win+R -> `shell:startup`).

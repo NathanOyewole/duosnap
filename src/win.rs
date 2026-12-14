@@ -6,18 +6,20 @@ use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
-use windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext;
+use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MessageBoxW, MSG,
-    PostQuitMessage, SetWindowPos, ShowWindow, GWL_EXSTYLE, MB_ICONINFORMATION, MB_OK,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, WM_HOTKEY, WS_EX_TOOLWINDOW,
+    DispatchMessageW, GetAncestor, GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    MessageBoxW, MSG, PostQuitMessage, SetWindowPos, ShowWindow, TranslateMessage, GA_ROOTOWNER,
+    GWL_EXSTYLE, MB_ICONINFORMATION, MB_OK, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, WM_HOTKEY,
+    WS_EX_TOOLWINDOW,
 };
 
 const EXTENDED_FRAME_BOUNDS: u32 = 9;
+const CLOAKED: u32 = 14;
 const PER_MONITOR_AWARE_V2: isize = -4;
 const MIN_SANE_BORDER: i32 = 64;
 
@@ -69,6 +71,19 @@ pub fn is_candidate(h: isize) -> bool {
         }
         let style = GetWindowLongW(h, GWL_EXSTYLE) as u32;
         if style & WS_EX_TOOLWINDOW != 0 {
+            return false;
+        }
+        if GetAncestor(h, GA_ROOTOWNER) != h {
+            return false;
+        }
+        let mut cloaked = 0u32;
+        let ok = DwmGetWindowAttribute(
+            h,
+            CLOAKED,
+            &mut cloaked as *mut u32 as *mut c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        if ok == 0 && cloaked != 0 {
             return false;
         }
         let mut pid = 0u32;
@@ -133,25 +148,41 @@ fn frame_border(h: isize) -> (i32, i32, i32, i32) {
     }
 }
 
+pub fn dpi_of(h: isize) -> u32 {
+    unsafe { GetDpiForWindow(h) }
+}
+
 pub fn place(h: isize, target: Rect) {
     if !is_window(h) {
         return;
     }
     let (left, top, right, bottom) = frame_border(h);
-    unsafe {
+    let raw = Rect {
+        x: target.x - left,
+        y: target.y - top,
+        w: target.w + left + right,
+        h: target.h + top + bottom,
+    };
+    let ok = unsafe {
         if IsIconic(h) != 0 || IsZoomed(h) != 0 {
             ShowWindow(h, SW_RESTORE);
         }
         SetWindowPos(
             h,
             0,
-            target.x - left,
-            target.y - top,
-            target.w + left + right,
-            target.h + top + bottom,
+            raw.x,
+            raw.y,
+            raw.w,
+            raw.h,
             SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    }
+        )
+    };
+    crate::log(&format!(
+        "place {h}: dpi {} target {target:?} border ({left},{top},{right},{bottom}) raw {raw:?} ok {ok} after_raw {:?} after_vis {:?}",
+        dpi_of(h),
+        raw_rect(h),
+        visible_rect(h)
+    ));
 }
 
 pub fn work_area(h: isize) -> Option<Rect> {
@@ -186,6 +217,11 @@ pub fn message_loop(mut on_hotkey: impl FnMut(i32)) {
         }
         if msg.message == WM_HOTKEY {
             on_hotkey(msg.wParam as i32);
+        } else {
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
     }
 }
